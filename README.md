@@ -28,7 +28,7 @@ blender --command extension build \
   --output-dir /path/to/blender-replay/dist
 ```
 
-In Blender, open **Edit → Preferences → Get Extensions**, use the menu in the top-right, choose **Install from Disk**, and select `blender_replay-0.2.1.zip`.
+In Blender, open **Edit → Preferences → Get Extensions**, use the menu in the top-right, choose **Install from Disk**, and select `blender_replay-0.4.0.zip`.
 
 Open **3D Viewport → Sidebar (`N`) → Replay**.
 
@@ -55,6 +55,14 @@ Automated tests install and exercise the packaged extension on Windows x64, macO
 7. Use **Replay Here** when the recording is meant to operate on the current selection instead.
 
 Recordings are saved as hidden Blender text data-blocks and can be exported as human-readable `.chronicle.json` files. Each recording can contain any number of pause-delimited capture segments. Import never evaluates Python source. File-opening, factory-reset, quit, and arbitrary Python-file operators are blocked during replay.
+
+### Performance and persistence
+
+Blender Replay waits 250 ms for dependency-graph changes to settle, then combines continuous direct edits into one latest-state checkpoint. Repeated mesh snapshots are content-addressed, so identical geometry is stored once.
+
+Embedded recordings use compressed text data. Legacy plain-JSON recordings remain readable. Recording data is persisted when recording starts, pauses, resumes, or stops; when **Capture State Now** is pressed; and before the `.blend` file is saved. This avoids rewriting the complete action history every few seconds while modeling.
+
+`MESH_OT_loopcut_slide` is replayed through its following geometry checkpoint instead of executing its interactive modal macro in a non-interactive context. The replay summary reports this as a checkpoint fallback, not a dropped command. Checkpoints also remove stale modifiers that are absent from the recorded state.
 
 ## Verified replay demo
 

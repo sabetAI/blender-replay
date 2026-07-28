@@ -502,8 +502,18 @@ def apply_object_state(
             except (AttributeError, TypeError, ValueError):
                 warnings.append(f"Could not restore {obj.name}.data.{key}")
 
-    for modifier_state in state.get("modifiers", []):
+    modifier_states = state.get("modifiers")
+    if modifier_states is not None:
+        expected_names = {item["name"] for item in modifier_states}
+        for modifier in list(obj.modifiers):
+            if modifier.name not in expected_names:
+                obj.modifiers.remove(modifier)
+
+    for target_index, modifier_state in enumerate(modifier_states or []):
         modifier = obj.modifiers.get(modifier_state["name"])
+        if modifier is not None and modifier.type != modifier_state["type"]:
+            obj.modifiers.remove(modifier)
+            modifier = None
         if modifier is None:
             try:
                 modifier = obj.modifiers.new(modifier_state["name"], modifier_state["type"])
@@ -519,6 +529,12 @@ def apply_object_state(
                 setattr(modifier, key, from_jsonable(value))
             except (AttributeError, TypeError, ValueError):
                 continue
+        current_index = list(obj.modifiers).index(modifier)
+        if current_index != target_index:
+            try:
+                obj.modifiers.move(current_index, target_index)
+            except (AttributeError, RuntimeError):
+                warnings.append(f"Could not restore modifier order on {obj.name!r}")
     return obj, warnings
 
 

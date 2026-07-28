@@ -7,7 +7,7 @@ from typing import Any
 
 import bpy
 
-from .core import operator_identifier_to_path, validate_session
+from .core import operator_identifier_to_path, resolve_mesh_state, validate_session
 from .serialization import from_jsonable
 from .state import (
     apply_context,
@@ -25,6 +25,10 @@ BLOCKED_OPERATORS = {
     "WM_OT_read_factory_settings",
     "WM_OT_read_homefile",
     "SCRIPT_OT_python_file_run",
+}
+CHECKPOINT_ONLY_OPERATORS = {
+    # This macro requires interactive modal events and can crash Blender under EXEC_DEFAULT.
+    "MESH_OT_loopcut_slide",
 }
 
 
@@ -53,6 +57,11 @@ def execute_operator(context: bpy.types.Context, event: dict[str, Any]) -> str |
     identifier = event["idname"]
     if identifier in BLOCKED_OPERATORS or identifier.startswith("CHRONICLE_OT_"):
         return f"Blocked unsafe/internal operator {identifier}"
+    if identifier in CHECKPOINT_ONLY_OPERATORS:
+        return (
+            f"Skipped replay-unsafe modal operator {identifier}; "
+            "the recorded checkpoint restores its result"
+        )
     try:
         namespace, name = operator_identifier_to_path(identifier)
         operator = getattr(getattr(bpy.ops, namespace), name)
@@ -79,6 +88,7 @@ def execute_operator(context: bpy.types.Context, event: dict[str, Any]) -> str |
 
 def _apply_checkpoint(
     context: bpy.types.Context,
+    session: dict[str, Any],
     event: dict[str, Any],
     use_geometry: bool,
 ) -> tuple[int, list[str]]:
@@ -105,7 +115,12 @@ def _apply_checkpoint(
     if "scene" in event:
         warnings.extend(apply_scene_state(context, event["scene"]))
     if use_geometry:
-        for mesh_state in event.get("meshes", []):
+        for mesh_reference in event.get("meshes", []):
+            try:
+                mesh_state = resolve_mesh_state(session, mesh_reference)
+            except ValueError as exc:
+                warnings.append(str(exc))
+                continue
             obj = bpy.data.objects.get(mesh_state["object"])
             differs = obj is None or obj.type != "MESH"
             if not differs:
@@ -129,6 +144,7 @@ def play(
     result = {
         "operators": 0,
         "repairs": 0,
+        "checkpoint_fallbacks": 0,
         "segments": segment_count or (1 if session.get("events") else 0),
         "warnings": [],
     }
@@ -150,6 +166,7 @@ def play(
                 bpy.data.objects.remove(obj, do_unlink=True)
         repairs, warnings = _apply_checkpoint(
             context,
+            session,
             baseline,
             use_geometry=use_checkpoints,
         )
@@ -161,6 +178,17 @@ def play(
         if index == baseline_index and restore_baseline:
             continue
         if event_type == "operator":
+            if event.get("idname") in CHECKPOINT_ONLY_OPERATORS and use_checkpoints:
+                has_fallback = False
+                for candidate in events[index + 1 :]:
+                    if candidate.get("type") == "operator":
+                        break
+                    if candidate.get("type") == "checkpoint" and candidate.get("meshes"):
+                        has_fallback = True
+                        break
+                if has_fallback:
+                    result["checkpoint_fallbacks"] += 1
+                    continue
             error = execute_operator(context, event)
             if error:
                 result["warnings"].append(error)
@@ -171,6 +199,7 @@ def play(
         elif event_type == "checkpoint":
             repairs, warnings = _apply_checkpoint(
                 context,
+                session,
                 event,
                 use_geometry=use_checkpoints,
             )

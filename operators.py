@@ -99,7 +99,8 @@ class CHRONICLE_OT_checkpoint(Operator):
         return runtime.is_recording() and not runtime.is_paused(context)
 
     def execute(self, context):
-        runtime.poll(context)
+        runtime.poll(context, force_state=True)
+        runtime.commit_pending_state()
         runtime.save(context)
         self.report({"INFO"}, "Current state captured")
         return {"FINISHED"}
@@ -154,7 +155,9 @@ class CHRONICLE_OT_play(Operator):
         self.report(
             {"INFO"},
             f"Replayed {result['operators']} operators; "
-            f"{result['repairs']} geometry repairs; {warning_count} warnings",
+            f"{result['repairs']} geometry repairs; "
+            f"{result['checkpoint_fallbacks']} checkpoint fallbacks; "
+            f"{warning_count} warnings",
         )
         return {"FINISHED"}
 

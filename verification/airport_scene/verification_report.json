@@ -9,9 +9,10 @@
     "maximum_absolute_error": 0.0,
     "mean_absolute_error": 0.0
   },
-  "recording_events": 348,
+  "recording_events": 330,
   "replay_object_count": 68,
   "replay_result": {
+    "checkpoint_fallbacks": 0,
     "operators": 65,
     "repairs": 0,
     "segments": 1,

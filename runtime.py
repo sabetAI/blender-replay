@@ -10,7 +10,7 @@ import bpy
 from bpy.app.handlers import persistent
 
 from . import storage
-from .core import new_session
+from .core import coalesce_checkpoint, intern_mesh_state, new_session
 from .serialization import operator_fingerprint, operator_properties
 from .state import (
     capture_context,
@@ -24,8 +24,8 @@ from .state import (
     object_state_signature,
 )
 
-POLL_INTERVAL = 0.08
-AUTOSAVE_INTERVAL = 1.5
+POLL_INTERVAL = 0.1
+CAPTURE_DEBOUNCE = 0.25
 PENDING_STATE_GRACE = 1.0
 OWN_OPERATOR_PREFIX = "CHRONICLE_OT_"
 
@@ -35,8 +35,9 @@ _capture_guard = False
 _session: dict[str, Any] | None = None
 _started_at = 0.0
 _time_offset = 0.0
-_last_saved_at = 0.0
 _dirty = False
+_state_dirty = False
+_state_changed_at = 0.0
 _seen_operators: dict[int, str] = {}
 _operator_event_indices: dict[int, int] = {}
 _last_context_signature = ""
@@ -49,6 +50,7 @@ _updated_mesh_names: set[str] = set()
 _warned_meshes: set[str] = set()
 _pending_state_start: int | None = None
 _pending_state_changed_at = 0.0
+_last_context_overview: tuple[Any, ...] = ()
 
 
 def is_recording() -> bool:
@@ -67,10 +69,12 @@ def can_resume(context: bpy.types.Context) -> bool:
 
 
 def get_session(context: bpy.types.Context | None = None) -> dict[str, Any] | None:
+    global _session
     if _session is not None:
         return _session
     if context is not None:
-        return storage.read_session(context)
+        _session = storage.read_session(context)
+        return _session
     return None
 
 
@@ -120,12 +124,51 @@ def _insert_event(index: int, event: dict[str, Any]) -> int:
 
 def _append_state_event(event: dict[str, Any], pending: bool) -> int:
     global _pending_state_start, _pending_state_changed_at
+    if _session is None:
+        return -1
+    event.setdefault("time", _relative_time())
+    if pending and _pending_state_start is not None:
+        for event_index in range(_pending_state_start, len(_session["events"])):
+            previous = _session["events"][event_index]
+            if previous.get("type") != event.get("type"):
+                continue
+            if event.get("type") == "checkpoint":
+                previous_blobs = {
+                    mesh["blob"]
+                    for mesh in previous.get("meshes", [])
+                    if "blob" in mesh
+                }
+                event = coalesce_checkpoint(previous, event)
+            _session["events"][event_index] = event
+            if event.get("type") == "checkpoint":
+                retained_blobs = {
+                    mesh["blob"]
+                    for mesh in event.get("meshes", [])
+                    if "blob" in mesh
+                }
+                _prune_mesh_blobs(previous_blobs - retained_blobs)
+            _pending_state_changed_at = time.monotonic()
+            _mark_dirty()
+            return event_index
     event_index = _append_event(event)
     if pending and event_index >= 0:
         if _pending_state_start is None:
             _pending_state_start = event_index
         _pending_state_changed_at = time.monotonic()
     return event_index
+
+
+def _prune_mesh_blobs(candidates: set[str]) -> None:
+    if _session is None or not candidates:
+        return
+    referenced = {
+        mesh["blob"]
+        for event in _session["events"]
+        for mesh in event.get("meshes", [])
+        if mesh.get("blob") in candidates
+    }
+    for blob_id in candidates - referenced:
+        _session.get("mesh_blobs", {}).pop(blob_id, None)
 
 
 def _warn(message: str) -> None:
@@ -237,6 +280,16 @@ def _capture_context_event(
         _last_context_signature = signature
 
 
+def _context_overview(context: bpy.types.Context) -> tuple[Any, ...]:
+    active = context.view_layer.objects.active
+    return (
+        context.mode,
+        active.name if active else None,
+        tuple(sorted(obj.name for obj in context.selected_objects)),
+        tuple(context.tool_settings.mesh_select_mode),
+    )
+
+
 def _refresh_object_cache(context: bpy.types.Context) -> None:
     global _known_objects, _scene_signature, _world_signature
     _known_objects = {obj.name for obj in context.scene.objects}
@@ -338,7 +391,7 @@ def _capture_checkpoint(
                         f"{settings.max_checkpoint_vertices:,} vertices"
                     )
                 continue
-            mesh_states.append(state)
+            mesh_states.append(intern_mesh_state(_session, state))
 
     if (
         baseline
@@ -371,8 +424,13 @@ def _capture_checkpoint(
     _updated_mesh_names.clear()
 
 
-def poll(context: bpy.types.Context | None = None) -> None:
-    global _capture_guard, _last_saved_at, _pending_state_start
+def poll(
+    context: bpy.types.Context | None = None,
+    *,
+    force_state: bool = False,
+) -> None:
+    global _capture_guard, _pending_state_start, _state_dirty
+    global _last_context_overview
     if not _active or _paused or _capture_guard:
         return
     context = context or bpy.context
@@ -425,18 +483,30 @@ def poll(context: bpy.types.Context | None = None) -> None:
         if new_operator:
             _pending_state_start = None
 
-        _capture_checkpoint(
-            context,
-            reason="operator" if new_operator else "state",
-            pending=not new_operator,
+        now = time.monotonic()
+        overview = _context_overview(context)
+        overview_changed = overview != _last_context_overview
+        state_due = (
+            force_state
+            or new_operator
+            or overview_changed
+            or (_state_dirty and now - _state_changed_at >= CAPTURE_DEBOUNCE)
         )
-        _capture_context_event(
-            context,
-            force=new_operator,
-            pending=not new_operator,
-        )
-        if _dirty and time.monotonic() - _last_saved_at >= AUTOSAVE_INTERVAL:
-            save(context)
+        context_due = state_due or overview_changed
+        if state_due:
+            _capture_checkpoint(
+                context,
+                reason="operator" if new_operator else "state",
+                pending=not new_operator,
+            )
+            _state_dirty = False
+        if context_due:
+            _capture_context_event(
+                context,
+                force=new_operator,
+                pending=not new_operator,
+            )
+            _last_context_overview = overview
     finally:
         _capture_guard = False
 
@@ -458,8 +528,9 @@ def _ensure_timer() -> None:
 
 
 def start(context: bpy.types.Context) -> dict[str, Any]:
-    global _active, _paused, _session, _started_at, _time_offset, _last_saved_at
+    global _active, _paused, _session, _started_at, _time_offset
     global _last_context_signature, _dirty, _pending_state_start
+    global _state_dirty, _state_changed_at, _last_context_overview
     if _active or can_resume(context):
         raise RuntimeError("Finish or discard the paused recording before starting a new one")
     settings = context.scene.chronicle_settings
@@ -471,8 +542,10 @@ def start(context: bpy.types.Context) -> dict[str, Any]:
     )
     _started_at = time.monotonic()
     _time_offset = 0.0
-    _last_saved_at = 0.0
     _last_context_signature = ""
+    _last_context_overview = ()
+    _state_dirty = False
+    _state_changed_at = 0.0
     _seen_operators.clear()
     _operator_event_indices.clear()
     _updated_mesh_names.clear()
@@ -488,6 +561,7 @@ def start(context: bpy.types.Context) -> dict[str, Any]:
     _start_segment("recording_start")
     _capture_checkpoint(context, baseline=True, reason="recording_start")
     _capture_context_event(context, force=True)
+    _last_context_overview = _context_overview(context)
     _dirty = True
     save(context)
     _ensure_timer()
@@ -498,7 +572,7 @@ def pause(context: bpy.types.Context) -> dict[str, Any]:
     global _paused, _time_offset
     if not _active or _paused or _session is None:
         raise RuntimeError("Blender Replay is not actively capturing")
-    poll(context)
+    poll(context, force_state=True)
     commit_pending_state()
     _end_segment("pause")
     _time_offset = _relative_time()
@@ -514,6 +588,7 @@ def resume(context: bpy.types.Context) -> dict[str, Any]:
     global _active, _paused, _session, _started_at, _time_offset
     global _last_context_signature, _dirty, _pending_state_start
     global _known_objects, _world_signature, _scene_signature
+    global _state_dirty, _state_changed_at, _last_context_overview
 
     session = get_session(context)
     if session is None or session.get("recording_state") != "paused":
@@ -524,6 +599,9 @@ def resume(context: bpy.types.Context) -> dict[str, Any]:
     _started_at = time.monotonic()
     _time_offset = _last_recorded_time(session)
     _last_context_signature = ""
+    _last_context_overview = ()
+    _state_dirty = False
+    _state_changed_at = 0.0
     _pending_state_start = None
     _known_objects = _recorded_object_names(session)
     _object_signatures.clear()
@@ -542,6 +620,7 @@ def resume(context: bpy.types.Context) -> dict[str, Any]:
     _start_segment("recording_resume")
     _capture_checkpoint(context, full=True, reason="recording_resume")
     _capture_context_event(context, force=True)
+    _last_context_overview = _context_overview(context)
     _dirty = True
     save(context)
     _ensure_timer()
@@ -549,12 +628,11 @@ def resume(context: bpy.types.Context) -> dict[str, Any]:
 
 
 def save(context: bpy.types.Context) -> None:
-    global _dirty, _last_saved_at
+    global _dirty
     if _session is None:
         return
     storage.write_session(context, _session)
     _dirty = False
-    _last_saved_at = time.monotonic()
 
 
 def stop(context: bpy.types.Context) -> dict[str, Any] | None:
@@ -565,7 +643,7 @@ def stop(context: bpy.types.Context) -> dict[str, Any] | None:
             return session
         _session = session
     elif not _paused:
-        poll(context)
+        poll(context, force_state=True)
         commit_pending_state()
         _end_segment("stop")
     _active = False
@@ -588,6 +666,7 @@ def discard(context: bpy.types.Context) -> None:
     context.window_manager.chronicle_is_paused = False
     text = bpy.data.texts.get(context.scene.chronicle_session_text)
     if text is not None:
+        storage.clear_cache(text)
         bpy.data.texts.remove(text)
     context.scene.chronicle_session_text = ""
     _session = None
@@ -596,28 +675,48 @@ def discard(context: bpy.types.Context) -> None:
 
 @persistent
 def depsgraph_update_handler(scene, depsgraph) -> None:
+    global _state_dirty, _state_changed_at
     if not _active or _paused or _capture_guard:
         return
+    had_updates = False
     for update in depsgraph.updates:
+        had_updates = True
         updated_id = getattr(update.id, "original", update.id)
         if isinstance(updated_id, bpy.types.Mesh):
             _updated_mesh_names.add(updated_id.name)
         elif isinstance(updated_id, bpy.types.Object) and updated_id.type == "MESH":
             _updated_mesh_names.add(updated_id.data.name)
+    if had_updates:
+        _state_dirty = True
+        _state_changed_at = time.monotonic()
 
 
 @persistent
 def load_pre_handler(_filepath) -> None:
-    global _active, _paused, _session, _dirty, _pending_state_start
+    global _active, _paused, _session, _dirty, _pending_state_start, _state_dirty
     _active = False
     _paused = False
     _session = None
     _dirty = False
+    _state_dirty = False
     _pending_state_start = None
+    storage.clear_cache()
     window_manager = getattr(bpy.context, "window_manager", None)
     if window_manager is not None:
         window_manager.chronicle_is_recording = False
         window_manager.chronicle_is_paused = False
+
+
+@persistent
+def save_pre_handler(_filepath) -> None:
+    context = bpy.context
+    if _session is None or context.scene is None:
+        return
+    if _active and not _paused:
+        poll(context, force_state=True)
+        commit_pending_state()
+    if _dirty:
+        save(context)
 
 
 def register() -> None:
@@ -625,6 +724,8 @@ def register() -> None:
         bpy.app.handlers.depsgraph_update_post.append(depsgraph_update_handler)
     if load_pre_handler not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(load_pre_handler)
+    if save_pre_handler not in bpy.app.handlers.save_pre:
+        bpy.app.handlers.save_pre.append(save_pre_handler)
 
 
 def unregister() -> None:
@@ -637,3 +738,5 @@ def unregister() -> None:
         bpy.app.handlers.depsgraph_update_post.remove(depsgraph_update_handler)
     if load_pre_handler in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(load_pre_handler)
+    if save_pre_handler in bpy.app.handlers.save_pre:
+        bpy.app.handlers.save_pre.remove(save_pre_handler)

@@ -30,6 +30,7 @@ addon = load_addon()
 addon.register()
 
 from blender_chronicle_test import playback, runtime, state, storage  # noqa: E402
+from blender_chronicle_test.recording_codec import STORAGE_MAGIC  # noqa: E402
 
 try:
     bpy.ops.object.select_all(action="SELECT")
@@ -120,7 +121,27 @@ try:
 
     cube.location.x = 9.0
     bpy.context.view_layer.update()
-    runtime.poll(bpy.context)
+    checkpoints_before = sum(
+        event.get("type") == "checkpoint" for event in resumed_session["events"]
+    )
+    mesh_blobs_before = len(resumed_session["mesh_blobs"])
+    vertex_x = cube.data.vertices[0].co.x
+    for offset in range(10):
+        cube.location.x = 9.0 + offset / 100.0
+        cube.data.vertices[0].co.x = vertex_x + offset / 100.0
+        cube.data.update()
+        bpy.context.view_layer.update()
+        runtime.poll(bpy.context, force_state=True)
+    cube.location.x = 9.0
+    cube.data.vertices[0].co.x = vertex_x
+    cube.data.update()
+    bpy.context.view_layer.update()
+    runtime.poll(bpy.context, force_state=True)
+    checkpoints_after = sum(
+        event.get("type") == "checkpoint" for event in resumed_session["events"]
+    )
+    assert checkpoints_after == checkpoints_before + 1
+    assert len(resumed_session["mesh_blobs"]) <= mesh_blobs_before + 1
     session = runtime.stop(bpy.context)
     assert any(event["type"] == "checkpoint" for event in session["events"])
     assert session["recording_state"] == "stopped"
@@ -131,10 +152,20 @@ try:
     }
     assert "MESH_OT_primitive_uv_sphere_add" not in operator_ids
     assert storage.read_session(bpy.context)["name"] == "Blender smoke test"
+    assert bpy.data.texts[bpy.context.scene.chronicle_session_text].as_string().startswith(
+        STORAGE_MAGIC
+    )
+    assert session["mesh_blobs"]
+    assert all(
+        "blob" in mesh
+        for event in session["events"]
+        for mesh in event.get("meshes", [])
+    )
 
     cube.data.materials.clear()
     bpy.data.materials.remove(material)
     cube.location.x = 20.0
+    cube.modifiers.new("Obsolete Shrinkwrap", "SHRINKWRAP")
     result = playback.play(
         bpy.context,
         session,
@@ -149,6 +180,7 @@ try:
     assert bpy.data.objects["Recorded Camera"].data.ortho_scale == 12.0
     assert bpy.data.objects["Recorded Light"].data.energy == 800.0
     assert bpy.context.scene.render.resolution_x == 640
+    assert bpy.data.objects["Recorded Cube"].modifiers.get("Obsolete Shrinkwrap") is None
     assert result["warnings"] == []
     assert result["segments"] == 2
 
@@ -169,6 +201,34 @@ try:
     before = cube.location.x
     assert playback.execute_operator(bpy.context, event) is None
     assert abs(cube.location.x - before - 1.0) < 1e-6
+
+    loopcut_event = {
+        "idname": "MESH_OT_loopcut_slide",
+        "properties": {},
+        "area_type": None,
+        "region_type": None,
+    }
+    warning = playback.execute_operator(bpy.context, loopcut_event)
+    assert "Skipped replay-unsafe modal operator" in warning
+    fallback_session = {
+        "schema_version": 1,
+        "events": [
+            {"type": "operator", **loopcut_event},
+            {
+                "type": "checkpoint",
+                "meshes": [state.capture_mesh_state(cube, 1000)],
+            },
+        ],
+        "warnings": [],
+    }
+    fallback_result = playback.play(
+        bpy.context,
+        fallback_session,
+        restore_baseline=False,
+        use_checkpoints=True,
+    )
+    assert fallback_result["checkpoint_fallbacks"] == 1
+    assert fallback_result["warnings"] == []
 finally:
     addon.unregister()
 
